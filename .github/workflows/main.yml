@@ -1,0 +1,162 @@
+
+name: REDLINE Performance - Windows Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build REDLINE 2.11.6
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Locate REDLINE project
+        id: locate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $workspace = $env:GITHUB_WORKSPACE
+          $project = $null
+
+          # First, search for an already extracted project.
+          $packages = @(
+            Get-ChildItem $workspace -Filter package.json -File -Recurse |
+            Where-Object {
+              $_.FullName -notmatch '[\\/](node_modules|\.git|release)[\\/]' -and
+              (Test-Path (Join-Path $_.Directory.FullName 'electron/main.cjs'))
+            }
+          )
+
+          foreach ($item in $packages) {
+            $pkg = Get-Content $item.FullName -Raw | ConvertFrom-Json
+            if ($pkg.name -eq 'redline-performance' -and $pkg.scripts.'dist:win') {
+              $project = $item.Directory.FullName
+              break
+            }
+          }
+
+          # If not extracted, locate the original ZIP.
+          if (-not $project) {
+            $archives = @(
+              Get-ChildItem $workspace -Filter 'REDLINE-Performance-*.zip' -File -Recurse |
+              Where-Object {
+                $_.FullName -notmatch '[\\/](node_modules|\.git|release)[\\/]'
+              }
+            )
+
+            if ($archives.Count -eq 0) {
+              throw 'REDLINE source ZIP or extracted project not found.'
+            }
+
+            $extract = Join-Path $env:RUNNER_TEMP 'redline-source'
+
+            New-Item -ItemType Directory -Path $extract -Force | Out-Null
+
+            foreach ($archive in $archives) {
+              Expand-Archive -LiteralPath $archive.FullName -DestinationPath $extract -Force
+            }
+
+            $packages = @(
+              Get-ChildItem $extract -Filter package.json -File -Recurse |
+              Where-Object {
+                $_.FullName -notmatch '[\\/](node_modules|\.git|release)[\\/]' -and
+                (Test-Path (Join-Path $_.Directory.FullName 'electron/main.cjs'))
+              }
+            )
+
+            foreach ($item in $packages) {
+              $pkg = Get-Content $item.FullName -Raw | ConvertFrom-Json
+              if ($pkg.name -eq 'redline-performance' -and $pkg.scripts.'dist:win') {
+                $project = $item.Directory.FullName
+                break
+              }
+            }
+          }
+
+          if (-not $project) {
+            throw 'Valid REDLINE project not found. Check the uploaded ZIP structure.'
+          }
+
+          $pkg = Get-Content (Join-Path $project 'package.json') -Raw | ConvertFrom-Json
+
+          Write-Host "Project: $project"
+          Write-Host "Version: $($pkg.version)"
+
+          "project_dir=$project" >> $env:GITHUB_OUTPUT
+          "version=$($pkg.version)" >> $env:GITHUB_OUTPUT
+
+      - name: Install dependencies
+        shell: pwsh
+        env:
+          PROJECT_DIR: ${{ steps.locate.outputs.project_dir }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          Set-Location $env:PROJECT_DIR
+
+          if (Test-Path package-lock.json) {
+            npm ci --no-audit --no-fund
+          } else {
+            npm install --no-audit --no-fund
+          }
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Dependency installation failed: $LASTEXITCODE"
+          }
+
+      - name: Build Windows executable
+        shell: pwsh
+        env:
+          PROJECT_DIR: ${{ steps.locate.outputs.project_dir }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          Set-Location $env:PROJECT_DIR
+
+          npm run dist:win
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "REDLINE build failed: $LASTEXITCODE"
+          }
+
+          $release = Join-Path $env:PROJECT_DIR 'release'
+
+          if (-not (Test-Path $release)) {
+            throw 'Release folder was not generated.'
+          }
+
+          $executables = @(Get-ChildItem $release -Filter '*.exe' -File)
+
+          if ($executables.Count -eq 0) {
+            throw 'No Windows executable was generated.'
+          }
+
+          Write-Host 'Generated executables:'
+          $executables | ForEach-Object {
+            Write-Host $_.FullName
+          }
+
+      - name: Upload REDLINE executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: REDLINE-Performance-${{ steps.locate.outputs.version }}-Windows
+          path: ${{ steps.locate.outputs.project_dir }}/release/*.exe
+          if-no-files-found: error
+          retention-days: 14
