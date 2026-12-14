@@ -1,5 +1,5 @@
 
-name: REDLINE Performance - Windows Build
+name: REDLINE Performance - Full ZIP Build
 
 on:
   workflow_dispatch:
@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   build:
-    name: Build REDLINE 2.11.6
+    name: Validate ZIP, Test and Build EXE
     runs-on: windows-latest
     timeout-minutes: 60
 
@@ -25,138 +25,299 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: ''
 
-      - name: Locate REDLINE project
-        id: locate
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Find and inspect uploaded ZIP
+        id: inspect
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
 
-          $workspace = $env:GITHUB_WORKSPACE
-          $project = $null
+          @'
+          import os
+          import sys
+          import json
+          import glob
+          import zipfile
+          import shutil
+          import tempfile
+          from pathlib import Path
 
-          # First, search for an already extracted project.
-          $packages = @(
-            Get-ChildItem $workspace -Filter package.json -File -Recurse |
-            Where-Object {
-              $_.FullName -notmatch '[\\/](node_modules|\.git|release)[\\/]' -and
-              (Test-Path (Join-Path $_.Directory.FullName 'electron/main.cjs'))
-            }
+          workspace = Path(os.environ["GITHUB_WORKSPACE"])
+          output = os.environ["GITHUB_OUTPUT"]
+
+          ignored = {".git", "node_modules", "release", "__MACOSX"}
+
+          archives = []
+          for path in workspace.rglob("*"):
+              if not path.is_file() or path.suffix.lower() != ".zip":
+                  continue
+              if any(part in ignored for part in path.parts):
+                  continue
+              archives.append(path)
+
+          if not archives:
+              sys.exit("ERROR: Nenhum ZIP encontrado no repositorio.")
+
+          valid = []
+
+          required = [
+              "electron/main.cjs",
+              "electron/preload.cjs",
+              "src/main.jsx",
+              "vite.config.js"
+          ]
+
+          for archive in archives:
+              try:
+                  with zipfile.ZipFile(archive) as z:
+                      entries = {
+                          n.replace("\\", "/").strip("/")
+                          for n in z.namelist()
+                          if n and not n.endswith("/")
+                      }
+
+                      packages = [
+                          n for n in entries
+                          if n.endswith("/package.json") or n == "package.json"
+                      ]
+
+                      for package_path in packages:
+                          folder = package_path.rsplit("/", 1)[0] if "/" in package_path else ""
+                          prefix = folder + "/" if folder else ""
+
+                          try:
+                              pkg = json.loads(z.read(package_path))
+                          except Exception:
+                              continue
+
+                          scripts = pkg.get("scripts", {})
+                          if not scripts.get("dist:win"):
+                              continue
+
+                          if not all(prefix + item in entries for item in required):
+                              continue
+
+                          version = pkg.get("version", "0.0.0")
+
+                          def version_key(v):
+                              try:
+                                  return tuple(int(x) for x in v.split(".")[:3])
+                              except Exception:
+                                  return (0, 0, 0)
+
+                          if version_key(version) < (2, 11, 6):
+                              continue
+
+                          valid.append({
+                              "archive": archive,
+                              "prefix": prefix,
+                              "version": version,
+                              "package": pkg
+                          })
+
+                          break
+
+              except Exception as error:
+                  print(f"ZIP ignorado: {archive.name}: {error}")
+
+          if not valid:
+              sys.exit(
+                  "ERROR: Nenhum ZIP contem um projeto REDLINE valido. "
+                  "Verifique package.json, Electron, Vite e dist:win."
+              )
+
+          valid.sort(
+              key=lambda x: (
+                  version_key(x["version"]),
+                  x["archive"].stat().st_mtime,
+                  x["archive"].stat().st_size
+              ),
+              reverse=True
           )
 
-          foreach ($item in $packages) {
-            $pkg = Get-Content $item.FullName -Raw | ConvertFrom-Json
-            if ($pkg.name -eq 'redline-performance' -and $pkg.scripts.'dist:win') {
-              $project = $item.Directory.FullName
-              break
-            }
+          selected = valid[0]
+
+          print("ZIP selecionado:", selected["archive"].name)
+          print("Versao:", selected["version"])
+          print("Projeto:", selected["package"].get("name"))
+          print("Arquivos encontrados e validados.")
+
+          destination = Path(tempfile.gettempdir()) / "redline-validated-source"
+
+          if destination.exists():
+              shutil.rmtree(destination)
+
+          destination.mkdir(parents=True)
+
+          prefix = selected["prefix"]
+
+          with zipfile.ZipFile(selected["archive"]) as z:
+              for info in z.infolist():
+                  name = info.filename.replace("\\", "/")
+
+                  if info.is_dir():
+                      continue
+
+                  if prefix:
+                      if not name.startswith(prefix):
+                          continue
+                      name = name[len(prefix):]
+
+                  if not name or name.startswith("/"):
+                      continue
+
+                  target = (destination / name).resolve()
+
+                  if destination.resolve() not in target.parents:
+                      raise RuntimeError("Caminho inseguro encontrado no ZIP.")
+
+                  target.parent.mkdir(parents=True, exist_ok=True)
+
+                  with z.open(info) as source, open(target, "wb") as dest:
+                      shutil.copyfileobj(source, dest)
+
+          package_file = destination / "package.json"
+
+          if not package_file.exists():
+              raise RuntimeError("package.json nao foi extraido.")
+
+          with open(package_file, encoding="utf-8") as f:
+              package = json.load(f)
+
+          if not package.get("scripts", {}).get("dist:win"):
+              raise RuntimeError("Script dist:win ausente.")
+
+          with open(output, "a", encoding="utf-8") as f:
+              f.write(f"project_dir={destination}\n")
+              f.write(f"version={selected['version']}\n")
+
+          print("ZIP extraido com sucesso:", destination)
+          '@ | python -
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Falha ao inspecionar ou extrair o ZIP."
           }
 
-          # If not extracted, locate the original ZIP.
-          if (-not $project) {
-            $archives = @(
-              Get-ChildItem $workspace -Filter 'REDLINE-Performance-*.zip' -File -Recurse |
-              Where-Object {
-                $_.FullName -notmatch '[\\/](node_modules|\.git|release)[\\/]'
-              }
-            )
+      - name: Validate project structure
+        shell: pwsh
+        env:
+          PROJECT_DIR: ${{ steps.inspect.outputs.project_dir }}
+        run: |
+          $ErrorActionPreference = 'Stop'
 
-            if ($archives.Count -eq 0) {
-              throw 'REDLINE source ZIP or extracted project not found.'
-            }
-
-            $extract = Join-Path $env:RUNNER_TEMP 'redline-source'
-
-            New-Item -ItemType Directory -Path $extract -Force | Out-Null
-
-            foreach ($archive in $archives) {
-              Expand-Archive -LiteralPath $archive.FullName -DestinationPath $extract -Force
-            }
-
-            $packages = @(
-              Get-ChildItem $extract -Filter package.json -File -Recurse |
-              Where-Object {
-                $_.FullName -notmatch '[\\/](node_modules|\.git|release)[\\/]' -and
-                (Test-Path (Join-Path $_.Directory.FullName 'electron/main.cjs'))
-              }
-            )
-
-            foreach ($item in $packages) {
-              $pkg = Get-Content $item.FullName -Raw | ConvertFrom-Json
-              if ($pkg.name -eq 'redline-performance' -and $pkg.scripts.'dist:win') {
-                $project = $item.Directory.FullName
-                break
-              }
-            }
+          if (-not $env:PROJECT_DIR) {
+            throw "Diretorio do projeto nao foi informado."
           }
 
-          if (-not $project) {
-            throw 'Valid REDLINE project not found. Check the uploaded ZIP structure.'
+          Set-Location $env:PROJECT_DIR
+
+          $required = @(
+            "package.json",
+            "electron/main.cjs",
+            "electron/preload.cjs",
+            "src/main.jsx",
+            "vite.config.js",
+            "assets/redline.ico"
+          )
+
+          foreach ($file in $required) {
+            if (-not (Test-Path $file)) {
+              throw "Arquivo obrigatorio ausente: $file"
+            }
+
+            Write-Host "[OK] $file"
           }
 
-          $pkg = Get-Content (Join-Path $project 'package.json') -Raw | ConvertFrom-Json
+          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
 
-          Write-Host "Project: $project"
-          Write-Host "Version: $($pkg.version)"
-
-          "project_dir=$project" >> $env:GITHUB_OUTPUT
-          "version=$($pkg.version)" >> $env:GITHUB_OUTPUT
+          Write-Host "Projeto: $($pkg.name)"
+          Write-Host "Versao: $($pkg.version)"
+          Write-Host "Build: $($pkg.scripts.'dist:win')"
 
       - name: Install dependencies
         shell: pwsh
         env:
-          PROJECT_DIR: ${{ steps.locate.outputs.project_dir }}
+          PROJECT_DIR: ${{ steps.inspect.outputs.project_dir }}
         run: |
           $ErrorActionPreference = 'Stop'
-
           Set-Location $env:PROJECT_DIR
 
-          if (Test-Path package-lock.json) {
-            npm ci --no-audit --no-fund
-          } else {
-            npm install --no-audit --no-fund
-          }
+          npm install --no-audit --no-fund --no-progress
 
           if ($LASTEXITCODE -ne 0) {
-            throw "Dependency installation failed: $LASTEXITCODE"
+            throw "Falha na instalacao das dependencias."
           }
 
-      - name: Build Windows executable
+      - name: Run all automated tests and build
         shell: pwsh
         env:
-          PROJECT_DIR: ${{ steps.locate.outputs.project_dir }}
+          PROJECT_DIR: ${{ steps.inspect.outputs.project_dir }}
         run: |
           $ErrorActionPreference = 'Stop'
-
           Set-Location $env:PROJECT_DIR
+
+          Write-Host "Executando testes e compilacao completa..."
 
           npm run dist:win
 
           if ($LASTEXITCODE -ne 0) {
-            throw "REDLINE build failed: $LASTEXITCODE"
+            throw "Testes ou compilacao falharam. Verifique o log acima."
           }
 
-          $release = Join-Path $env:PROJECT_DIR 'release'
+      - name: Verify generated executable
+        id: verify
+        shell: pwsh
+        env:
+          PROJECT_DIR: ${{ steps.inspect.outputs.project_dir }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $release = Join-Path $env:PROJECT_DIR "release"
 
           if (-not (Test-Path $release)) {
-            throw 'Release folder was not generated.'
+            throw "Pasta release nao encontrada."
           }
 
-          $executables = @(Get-ChildItem $release -Filter '*.exe' -File)
+          $files = @(Get-ChildItem $release -Filter '*.exe' -File)
 
-          if ($executables.Count -eq 0) {
-            throw 'No Windows executable was generated.'
+          if ($files.Count -eq 0) {
+            throw "Nenhum executavel EXE foi gerado."
           }
 
-          Write-Host 'Generated executables:'
-          $executables | ForEach-Object {
-            Write-Host $_.FullName
+          foreach ($file in $files) {
+            if ($file.Length -lt 1MB) {
+              throw "Executavel suspeito ou incompleto: $($file.Name)"
+            }
+
+            Write-Host "[OK] $($file.Name)"
+            Write-Host "Tamanho: $([math]::Round($file.Length / 1MB, 2)) MB"
           }
 
-      - name: Upload REDLINE executable
+          "exe_count=$($files.Count)" >> $env:GITHUB_OUTPUT
+
+      - name: Upload final REDLINE EXE
         uses: actions/upload-artifact@v4
         with:
-          name: REDLINE-Performance-${{ steps.locate.outputs.version }}-Windows
-          path: ${{ steps.locate.outputs.project_dir }}/release/*.exe
+          name: REDLINE-Performance-${{ steps.inspect.outputs.version }}-Windows
+          path: ${{ steps.inspect.outputs.project_dir }}/release/*.exe
           if-no-files-found: error
-          retention-days: 14
+          compression-level: 0
+          retention-days: 30
+
+      - name: Build summary
+        if: success()
+        shell: pwsh
+        run: |
+          Write-Host "=================================="
+          Write-Host " REDLINE BUILD SUCCESSFUL"
+          Write-Host "=================================="
+          Write-Host "ZIP validado."
+          Write-Host "Dependencias instaladas."
+          Write-Host "Testes executados."
+          Write-Host "EXE gerado e verificado."
